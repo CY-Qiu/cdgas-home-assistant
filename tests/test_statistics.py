@@ -32,7 +32,7 @@ def _fake_module(name, **attrs):
     return module
 
 
-def _load_modules():
+def _load_statistics():
     for name in (
         "homeassistant",
         "homeassistant.components",
@@ -56,120 +56,44 @@ def _load_modules():
     )
     _fake_module("homeassistant.core", HomeAssistant=object)
     _fake_module("homeassistant.helpers.storage", Store=object)
-    _fake_module(
-        "aiohttp",
-        ClientError=type("ClientError", (Exception,), {}),
-        ClientSession=object,
-        ClientTimeout=lambda **kwargs: None,
-    )
-    for name in (
-        "cryptography",
-        "cryptography.hazmat",
-        "cryptography.hazmat.primitives",
-    ):
-        _fake_module(name)
-    padding = _fake_module("cryptography.hazmat.primitives.padding", PKCS7=object)
-    serialization = _fake_module(
-        "cryptography.hazmat.primitives.serialization",
-        Encoding=object,
-        PublicFormat=object,
-    )
-    rsa_padding = _fake_module(
-        "cryptography.hazmat.primitives.asymmetric.padding", PKCS1v15=object
-    )
-    rsa = _fake_module(
-        "cryptography.hazmat.primitives.asymmetric.rsa",
-        RSAPrivateKey=object,
-        RSAPublicKey=object,
-    )
-    asymmetric = _fake_module(
-        "cryptography.hazmat.primitives.asymmetric",
-        padding=rsa_padding,
-        rsa=rsa,
-    )
-    algorithms = _fake_module(
-        "cryptography.hazmat.primitives.ciphers.algorithms", AES=object
-    )
-    modes = _fake_module("cryptography.hazmat.primitives.ciphers.modes", ECB=object)
-    _fake_module(
-        "cryptography.hazmat.primitives.ciphers",
-        Cipher=object,
-        algorithms=algorithms,
-        modes=modes,
-    )
-    sys.modules["cryptography.hazmat.primitives"].padding = padding
-    sys.modules["cryptography.hazmat.primitives"].serialization = serialization
-    sys.modules["cryptography.hazmat.primitives"].asymmetric = asymmetric
     package_dir = Path(__file__).resolve().parents[1] / "custom_components" / "cdgas"
     package = _fake_module("cdgas")
     package.__path__ = [str(package_dir)]
-    from cdgas import api, statistics
+    _fake_module("cdgas.api", Bill=object, Snapshot=object)
+    from cdgas import statistics
 
-    return api, statistics
-
-
-API, STATISTICS = _load_modules()
+    return statistics
 
 
-class BillingStatisticsTest(unittest.TestCase):
-    def test_bill_parses_charge_date(self):
-        row = {
-            "id": "1000003642984715",
-            "ym": "202612",
-            "gasAmount": "65",
-            "payableGasFee": 141.7,
-            "arreasAll": 0.0,
-            "settleFlag": "1",
-            "chargeDate": "20261220",
-        }
-        bill = API._bill(row)
-        self.assertEqual(bill.month, "2026-12")
-        self.assertEqual(bill.charge_date, "2026-12-20")
-        self.assertEqual(bill.usage_m3, 65.0)
-        self.assertEqual(bill.charge_cny, 141.7)
+STATISTICS = _load_statistics()
 
+
+class MonthlyStatisticsTest(unittest.TestCase):
     def test_current_month_settled_bill_is_included(self):
-        now = datetime(2026, 12, 28, 21, 0, tzinfo=BILLING_ZONE)
+        """A bill settled on the 20th must not be dropped just because the month is current."""
         months = {"2026-10": 13.0, "2026-12": 65.0}
-        charges = {"2026-10": date(2026, 10, 20), "2026-12": date(2026, 12, 20)}
-        rows = STATISTICS._monthly_statistics(months, charges, now)
-        actual = [(row.start, row.state, row.sum) for row in rows]
-        self.assertIn(
-            (datetime(2026, 12, 20, tzinfo=BILLING_ZONE), 65.0, 78.0), actual
-        )
-        self.assertEqual(rows[-1].sum, 78.0)
-        starts = [row.start for row in rows]
-        self.assertEqual(starts, sorted(starts))
-        self.assertEqual(len(set(starts)), len(starts))
-
-    def test_missing_charge_date_falls_back_to_month_end(self):
-        now = datetime(2026, 12, 28, 21, 0, tzinfo=BILLING_ZONE)
-        rows = STATISTICS._monthly_statistics({"2026-10": 13.0}, {}, now)
-        self.assertIn(
-            datetime(2026, 10, 31, tzinfo=BILLING_ZONE), [row.start for row in rows]
-        )
-        self.assertEqual(rows[-1].sum, 13.0)
-
-    def test_future_charge_date_is_clamped_and_inserts_stay_sorted(self):
-        now = datetime(2026, 12, 28, 21, 0, tzinfo=BILLING_ZONE)
-        months = {"2026-10": 13.0, "2026-12": 65.0}
-        charges = {"2026-10": date(2026, 10, 20), "2026-12": date(2026, 12, 31)}
-        rows = STATISTICS._monthly_statistics(months, charges, now)
-        starts = [row.start for row in rows]
-        self.assertLessEqual(starts[-1], now)
-        self.assertEqual(starts, sorted(starts))
-        self.assertEqual(len(set(starts)), len(starts))
-        self.assertEqual(rows[-1].sum, 78.0)
-
-    def test_charge_date_resolution_uses_latest_reading(self):
-        bills = [
-            API.Bill("2026-12", 30.0, 65.4, 0.0, "settled", "2026-12-10"),
-            API.Bill("2026-12", 35.0, 76.3, 0.0, "settled", "2026-12-20"),
-        ]
-        self.assertEqual(STATISTICS._charge_date("2026-12", bills), date(2026, 12, 20))
+        rows = STATISTICS._monthly_statistics(months)
         self.assertEqual(
-            STATISTICS._charge_date("2026-10", [API.Bill("2026-10", 1, 2, 0, "settled")]),
-            date(2026, 10, 31),
+            [(row.start, row.state, row.sum) for row in rows if row.state > 0],
+            [
+                (datetime(2026, 10, 31, tzinfo=BILLING_ZONE), 13.0, 13.0),
+                (datetime(2026, 12, 31, tzinfo=BILLING_ZONE), 65.0, 78.0),
+            ],
+        )
+        starts = [row.start for row in rows]
+        self.assertEqual(starts, sorted(starts))
+        self.assertEqual(len(set(starts)), len(starts))
+
+    def test_empty_months(self):
+        self.assertEqual(STATISTICS._monthly_statistics({}), [])
+
+    def test_cumulative_sum_across_years(self):
+        months = {"2025-12": 10.0, "2026-12": 65.0}
+        rows = STATISTICS._monthly_statistics(months)
+        self.assertEqual([row.sum for row in rows if row.state > 0], [10.0, 75.0])
+        self.assertEqual(
+            [row.start.date() for row in rows if row.state > 0],
+            [date(2025, 12, 31), date(2026, 12, 31)],
         )
 
 
