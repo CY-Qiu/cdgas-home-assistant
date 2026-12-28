@@ -62,6 +62,7 @@ class Bill:
     charge_cny: float | None
     arrears_cny: float | None
     settlement: str | None
+    charge_date: str | None = None
 
 
 @dataclass(frozen=True)
@@ -131,7 +132,18 @@ def _bill(row: dict) -> Bill:
         _number(row.get("payableGasFee")),
         _number(row.get("arreasAll")),
         settlement,
+        _charge_date(row),
     )
+
+
+def _charge_date(row: dict) -> str | None:
+    raw = row.get("chargeDate")
+    if not isinstance(raw, str) or len(raw) < 8 or not raw[:8].isdigit():
+        return None
+    try:
+        return date(int(raw[:4]), int(raw[4:6]), int(raw[6:8])).isoformat()
+    except ValueError:
+        return None
 
 
 def _encode(value: bytes) -> str:

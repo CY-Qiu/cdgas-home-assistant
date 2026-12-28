@@ -40,20 +40,47 @@ def _merge_months(
     return merged
 
 
-def _monthly_statistics(months: MonthlyTotals, today: date) -> list[StatisticData]:
-    """Place each closed billing month's increment on its last calendar day."""
-    rows: list[StatisticData] = []
-    total = 0.0
-    for month, value in sorted(months.items()):
-        period = date.fromisoformat(f"{month}-01")
-        if period >= today.replace(day=1):
-            break
-        start = datetime(
-            period.year,
-            period.month,
-            monthrange(period.year, period.month)[1],
+def _charge_date(month: str, bills: list[Bill] | None) -> date:
+    """Return the meter-reading date of a billing month, falling back to month end."""
+    if bills:
+        dates = sorted(
+            date.fromisoformat(bill.charge_date)
+            for bill in bills
+            if bill.charge_date is not None
+        )
+        if dates:
+            return dates[-1]
+    year, mon = (int(part) for part in month.split("-"))
+    return date(year, mon, monthrange(year, mon)[1])
+
+
+def _monthly_statistics(
+    months: MonthlyTotals,
+    charges: dict[str, date],
+    now: datetime,
+) -> list[StatisticData]:
+    """Publish every settled billing month at its meter-reading date.
+
+    A bill whose month equals the current calendar month is already settled
+    (Chengdu Gas reads the meter around the 20th), so it must not be dropped.
+    """
+    points: list[tuple[datetime, float]] = []
+    for month, value in months.items():
+        start = datetime.combine(
+            charges.get(month) or _charge_date(month, None),
+            datetime.min.time(),
             tzinfo=BILLING_ZONE,
         )
+        if start > now:
+            start = now.replace(minute=0, second=0, microsecond=0)
+        points.append((start, value))
+    points.sort(key=lambda item: item[0])
+    rows: list[StatisticData] = []
+    total = 0.0
+    previous_start: datetime | None = None
+    for start, value in points:
+        if previous_start is not None and start <= previous_start + timedelta(hours=1):
+            start = previous_start + timedelta(hours=2)
         # Rewrite the preceding baseline too, so loading an older month later
         # cannot leave a stale zero between two cumulative readings.
         rows.append(
@@ -61,6 +88,7 @@ def _monthly_statistics(months: MonthlyTotals, today: date) -> list[StatisticDat
         )
         total = round(total + value, 8)
         rows.append(StatisticData(start=start, state=value, sum=total))
+        previous_start = start
     return rows
 
 
@@ -98,6 +126,11 @@ class BillingStatistics:
         grouped: dict[str, list[Bill]] = defaultdict(list)
         for bill in snapshot.bills:
             grouped[bill.month].append(bill)
+        charges = {
+            month: _charge_date(month, bills)
+            for month, bills in grouped.items()
+            if any(bill.charge_date for bill in bills)
+        }
         updated = {
             "usage": _merge_months(
                 ledger.get("usage", {}), grouped, lambda b: b.usage_m3
@@ -110,12 +143,12 @@ class BillingStatistics:
             await self._store.async_save(updated)
             self._ledger = updated
 
-        today = datetime.now(BILLING_ZONE).date()
+        now = datetime.now(BILLING_ZONE)
         for key, label, unit, unit_class in (
             ("usage", "月度账单用气量", UnitOfVolume.CUBIC_METERS, "volume"),
             ("cost", "月度账单燃气费", "CNY", None),
         ):
-            rows = _monthly_statistics(updated[key], today)
+            rows = _monthly_statistics(updated[key], charges, now)
             if not rows or rows == self._published.get(key):
                 continue
             metadata = StatisticMetaData(
